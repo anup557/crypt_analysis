@@ -114,6 +114,28 @@ inline __m128i enc_4_rounds(__m128i state, const __m128i *rnd_key) {
     return state;
 }
 
+// Generic reduced-round AES supporting 0.5-round increments (0.5 .. 10.0):
+// Full rounds use aesenc (SB -> SR -> MC -> AK); a trailing 0.5 round (or round 10)
+// uses aesenclast (SB -> SR -> AK without MixColumns).
+inline __m128i enc_n_rounds(__m128i state, const __m128i *rnd_key, double rounds) {
+    const int half_rounds = static_cast<int>(rounds * 2.0 + 0.5);
+    const int full_rounds = half_rounds / 2;
+    const bool has_half   = (half_rounds % 2) != 0;
+
+    state = _mm_xor_si128(state, rnd_key[0]);
+    for (int r = 1; r <= full_rounds; ++r) {
+        if (r == 10) {
+            state = _mm_aesenclast_si128(state, rnd_key[r]);
+        } else {
+            state = _mm_aesenc_si128(state, rnd_key[r]);
+        }
+    }
+    if (has_half && full_rounds < 10) {
+        state = _mm_aesenclast_si128(state, rnd_key[full_rounds + 1]);
+    }
+    return state;
+}
+
 #endif // ORACLE_H
 
 

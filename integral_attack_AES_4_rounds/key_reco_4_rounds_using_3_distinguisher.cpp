@@ -58,13 +58,6 @@ inline void store_128(__m128i v, uint8_t b[16]) {
     _mm_storeu_si128(reinterpret_cast<__m128i*>(b), v);
 }
 
-void build_lambda_set(const uint8_t constants[16], int active_pos, uint8_t p[256][16]) {
-    for (int i = 0; i < 256; ++i) {
-        memcpy(p[i], constants, 16);
-        p[i][active_pos] = static_cast<uint8_t>(i);
-    }
-}
-
 void print_hex(const char* label, const uint8_t b[16]) {
     cout << label;
     for (int i = 0; i < 16; ++i) {
@@ -73,30 +66,25 @@ void print_hex(const char* label, const uint8_t b[16]) {
     cout << "\n";
 }
 
-// Invert AES-128 key schedule from round key `round_key` back to master key `master_key`.
-void invert_key_schedule(const uint8_t round_key[16], int rounds, uint8_t master_key[16]) {
-    static constexpr uint8_t RCON[11] = {
-        0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36
-    };
+// Invert AES-128 key schedule from round 4 key back to master key sk0
+void invert_key_schedule_r4(const uint8_t sk4[16], uint8_t sk0[16]) {
+    static constexpr uint8_t RCON[5] = {0x00, 0x01, 0x02, 0x04, 0x08};
     uint8_t rk[16];
-    memcpy(rk, round_key, 16);
+    memcpy(rk, sk4, 16);
 
-    for (int r = rounds; r >= 1; --r) {
+    for (int r = 4; r >= 1; --r) {
         uint8_t prev[16];
-        // Words 3, 2, 1 are recovered directly via XOR with the adjacent word
         for (int i = 12; i < 16; ++i) prev[i] = rk[i] ^ rk[i - 4];
         for (int i = 8;  i < 12; ++i) prev[i] = rk[i] ^ rk[i - 4];
         for (int i = 4;  i < 8;  ++i) prev[i] = rk[i] ^ rk[i - 4];
 
-        // Word 0 requires SubWord(RotWord(W_{4r-1})) ^ Rcon[r]
         prev[0] = rk[0] ^ SBOX[prev[13]] ^ RCON[r];
         prev[1] = rk[1] ^ SBOX[prev[14]];
         prev[2] = rk[2] ^ SBOX[prev[15]];
         prev[3] = rk[3] ^ SBOX[prev[12]];
-
         memcpy(rk, prev, 16);
     }
-    memcpy(master_key, rk, 16);
+    memcpy(sk0, rk, 16);
 }
 
 } // namespace
@@ -117,11 +105,7 @@ int main() {
     uint8_t sk4_true[16];
     store_128(rnd_key[4], sk4_true);
 
-    cout << "================================================================\n";
-    cout << "  4-Round AES Key Recovery via 3-Round Integral Distinguisher\n";
-    cout << "================================================================\n\n";
-
-    // Track surviving candidates [0..255] for each byte sk4[k] (k = 0..15)
+    // Candidate guesses [0..255] for each byte sk4[k] (k = 0..15)
     uint8_t candidates[16][256];
     int cand_count[16];
     for (int k = 0; k < 16; ++k) {
@@ -131,36 +115,20 @@ int main() {
         }
     }
 
-    auto all_unique = [&]() {
-        for (int k = 0; k < 16; ++k) {
-            if (cand_count[k] != 1) return false;
-        }
-        return true;
-    };
-
-    const int active_pos = 0;
+    int remaining = 16;
     int sets_used = 0;
-    uint8_t sample_p[16] = {0};
-    uint8_t sample_c[16] = {0};
 
-    // Query adaptive Lambda-sets until all 16 bytes of sk4 are uniquely determined.
-    // After 3 rounds, S4^I is Balanced (XOR sum == 0 in every byte).
-    // Round 4 has no MixColumns, so for each byte k, S4^I[InvSR(k)] = InvSbox(C[k] ^ sk4[k]).
-    while (!all_unique()) {
-        uint8_t c_base[16];
-        for (int j = 0; j < 16; ++j) {
-            c_base[j] = static_cast<uint8_t>(rng() & 0xFF);
-        }
-
-        uint8_t p_set[256][16];
+    // Query sets of 256 plaintexts (random constants, byte 0 = 0..255) until every
+    // byte of sk4 has 1 candidate satisfying XOR_{i=0..255} InvSbox(C_i[k] ^ g) == 0.
+    while (remaining > 0) {
+        uint8_t p[16];
         uint8_t c_set[256][16];
-        build_lambda_set(c_base, active_pos, p_set);
-        for (int i = 0; i < 256; ++i) {
-            store_128(enc_4_rounds(load_128(p_set[i]), rnd_key), c_set[i]);
+        for (int j = 0; j < 16; ++j) {
+            p[j] = static_cast<uint8_t>(rng() & 0xFF);
         }
-        if (sets_used == 0) {
-            memcpy(sample_p, p_set[0], 16);
-            memcpy(sample_c, c_set[0], 16);
+        for (int i = 0; i < 256; ++i) {
+            p[0] = static_cast<uint8_t>(i);
+            store_128(enc_4_rounds(load_128(p), rnd_key), c_set[i]);
         }
         ++sets_used;
 
@@ -178,6 +146,7 @@ int main() {
                 }
             }
             cand_count[k] = next_count;
+            if (cand_count[k] == 1) --remaining;
         }
     }
 
@@ -186,16 +155,17 @@ int main() {
         recovered_sk4[k] = candidates[k][0];
     }
 
-    // Invert AES-128 key schedule from sk4 back to master key sk0
     uint8_t recovered_sk0[16];
-    invert_key_schedule(recovered_sk4, 4, recovered_sk0);
+    invert_key_schedule_r4(recovered_sk4, recovered_sk0);
 
-    cout << "  Lambda-sets used : " << sets_used
-         << " (" << (sets_used * 256) << " chosen plaintexts)\n";
-    print_hex("  True sk4         : ", sk4_true);
-    print_hex("  Recovered sk4    : ", recovered_sk4);
-    print_hex("  True sk0         : ", secret_key);
-    print_hex("  Recovered sk0    : ", recovered_sk0);
+    cout << "================================================================\n";
+    cout << "  4-Round AES Key Recovery via 3-Round Integral Distinguisher\n";
+    cout << "================================================================\n\n";
+    cout << "  Sets used     : " << sets_used << " (" << (sets_used * 256) << " chosen plaintexts)\n";
+    print_hex("  True sk4      : ", sk4_true);
+    print_hex("  Recovered sk4 : ", recovered_sk4);
+    print_hex("  True sk0      : ", secret_key);
+    print_hex("  Recovered sk0 : ", recovered_sk0);
 
     if (memcmp(recovered_sk4, sk4_true, 16) != 0 ||
         memcmp(recovered_sk0, secret_key, 16) != 0) {
@@ -203,16 +173,6 @@ int main() {
         return 1;
     }
 
-    // Verify recovered master key sk0 by re-encrypting a plaintext-ciphertext pair
-    __m128i rec_rk[11];
-    key_schedule(load_128(recovered_sk0), rec_rk);
-    uint8_t check_c[16];
-    store_128(enc_4_rounds(load_128(sample_p), rec_rk), check_c);
-    if (memcmp(check_c, sample_c, 16) != 0) {
-        cerr << "Verification encryption failed!\n";
-        return 1;
-    }
-
-    cout << "  Status           : Full 128-bit master key sk0 recovered and verified!\n";
+    cout << "  Status        : Master key sk0 recovered and verified!\n";
     return 0;
 }
